@@ -18,6 +18,18 @@ pub struct NetworkManager {
     active: bool,
 }
 
+fn cidr_covers(outer: &IpNet, inner: &IpNet) -> bool {
+    match (outer, inner) {
+        (IpNet::V4(o), IpNet::V4(i)) => {
+            o.prefix_len() <= i.prefix_len() && o.contains(&i.network())
+        }
+        (IpNet::V6(o), IpNet::V6(i)) => {
+            o.prefix_len() <= i.prefix_len() && o.contains(&i.network())
+        }
+        _ => false,
+    }
+}
+
 impl NetworkManager {
     pub fn new(
         fakeip_range: IpNet,
@@ -45,15 +57,25 @@ impl NetworkManager {
     }
 
     pub fn generate_nft_script(&self) -> String {
+        let fakeip_shadowed_by_ignore = self
+            .ignored_ip_cidrs
+            .iter()
+            .any(|cidr| cidr_covers(cidr, &self.fakeip_range));
+
         let mut prerouting_v4 = Vec::new();
         let mut prerouting_v6 = Vec::new();
 
-        match self.fakeip_range {
-            IpNet::V4(net) => prerouting_v4.push(IpNet::V4(net)),
-            IpNet::V6(net) => prerouting_v6.push(IpNet::V6(net)),
+        if !fakeip_shadowed_by_ignore {
+            match self.fakeip_range {
+                IpNet::V4(net) => prerouting_v4.push(IpNet::V4(net)),
+                IpNet::V6(net) => prerouting_v6.push(IpNet::V6(net)),
+            }
         }
 
         for cidr in &self.allowed_ip_cidrs {
+            if fakeip_shadowed_by_ignore && cidr == &self.fakeip_range {
+                continue;
+            }
             match cidr {
                 IpNet::V4(net) => {
                     if !prerouting_v4.contains(&IpNet::V4(*net)) {
@@ -71,12 +93,17 @@ impl NetworkManager {
         let mut output_v4 = Vec::new();
         let mut output_v6 = Vec::new();
 
-        match self.fakeip_range {
-            IpNet::V4(net) => output_v4.push(IpNet::V4(net)),
-            IpNet::V6(net) => output_v6.push(IpNet::V6(net)),
+        if !fakeip_shadowed_by_ignore {
+            match self.fakeip_range {
+                IpNet::V4(net) => output_v4.push(IpNet::V4(net)),
+                IpNet::V6(net) => output_v6.push(IpNet::V6(net)),
+            }
         }
 
         for cidr in &self.output_ip_cidrs {
+            if fakeip_shadowed_by_ignore && cidr == &self.fakeip_range {
+                continue;
+            }
             match cidr {
                 IpNet::V4(net) => {
                     if !output_v4.contains(&IpNet::V4(*net)) {
@@ -135,6 +162,24 @@ impl NetworkManager {
         let mut prerouting_rules = Vec::new();
         prerouting_rules.push(format!("        {}\n", nft_egress_exclude_expr));
 
+        // Ensure fakeip_range is never shadowed by broader `ignore` IP rules (e.g. fd00::/8=ignore)
+        if fakeip_shadowed_by_ignore {
+            match self.fakeip_range {
+                IpNet::V4(net) => {
+                    prerouting_rules.push(format!(
+                        "        {}fib daddr type != local ip daddr {{ {} }} meta l4proto {{ tcp, udp }} tproxy ip to :{} meta mark set {} accept\n",
+                        iif_clause, net, self.listen_port, nft_set_mark_expr
+                    ));
+                }
+                IpNet::V6(net) => {
+                    prerouting_rules.push(format!(
+                        "        {}fib daddr type != local ip6 daddr {{ {} }} meta l4proto {{ tcp, udp }} tproxy ip6 to :{} meta mark set {} accept\n",
+                        iif_clause, net, self.listen_port, nft_set_mark_expr
+                    ));
+                }
+            }
+        }
+
         if !ignored_v4.is_empty() {
             let v4_set = ignored_v4
                 .iter()
@@ -180,6 +225,23 @@ impl NetworkManager {
         let mut output_rules = Vec::new();
         output_rules.push(format!("        {}\n", nft_egress_exclude_expr));
         output_rules.push("        ct direction reply accept\n".to_string());
+
+        if fakeip_shadowed_by_ignore {
+            match self.fakeip_range {
+                IpNet::V4(net) => {
+                    output_rules.push(format!(
+                        "        fib daddr type != local ip daddr {{ {} }} meta l4proto {{ tcp, udp }} meta mark set {} accept\n",
+                        net, nft_set_mark_expr
+                    ));
+                }
+                IpNet::V6(net) => {
+                    output_rules.push(format!(
+                        "        fib daddr type != local ip6 daddr {{ {} }} meta l4proto {{ tcp, udp }} meta mark set {} accept\n",
+                        net, nft_set_mark_expr
+                    ));
+                }
+            }
+        }
 
         if !ignored_v4.is_empty() {
             let v4_set = ignored_v4
@@ -682,5 +744,97 @@ mod tests {
         let out_mark_v6 = output_chain.find("ip6 daddr { fd42:a159:f9f0:1ca::/64 }").expect("output mark v6");
         assert!(out_ignore_v4 < out_mark_v6);
         assert!(out_ignore_v6 < out_mark_v6);
+    }
+
+    #[test]
+    fn test_generate_nft_script_fakeip_precedes_overlapping_ignore() {
+        // IPv6 fakeip inside ignored fd00::/8 (e.g. fd00::/8=ignore with fd42::/64 fakeip)
+        let fakeip_v6 = "fd42:a159:f9f0:1ca::/64".parse().unwrap();
+        let fwmark = FwMark::parse("0x8000/0x8000").unwrap();
+        let egress_mark = FwMark::parse("0x80/0x80").unwrap();
+        let nm_v6 = NetworkManager::new(
+            fakeip_v6,
+            vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+            vec![],
+            vec![
+                "fd00::/8".parse().unwrap(),
+                "fe80::/10".parse().unwrap(),
+                "192.168.0.0/16".parse().unwrap(),
+            ],
+            7080,
+            7080,
+            fwmark.clone(),
+            egress_mark.clone(),
+            vec!["wg42*".to_string()],
+        );
+
+        let script = nm_v6.generate_nft_script();
+        let prerouting_chain = script
+            .split("chain prerouting {")
+            .nth(1)
+            .unwrap()
+            .split("chain output {")
+            .next()
+            .unwrap();
+        let output_chain = script.split("chain output {").nth(1).unwrap();
+
+        let pre_fakeip = prerouting_chain
+            .find("ip6 daddr { fd42:a159:f9f0:1ca::/64 } meta l4proto { tcp, udp } tproxy ip6 to :7080")
+            .expect("prerouting fakeip v6 rule");
+        let pre_ignore_v6 = prerouting_chain
+            .find("ip6 daddr { fd00::/8, fe80::/10 } accept")
+            .expect("prerouting ignore v6");
+        let pre_all_v6 = prerouting_chain
+            .find("ip6 daddr { ::/0 } meta l4proto { tcp, udp } tproxy ip6 to :7080")
+            .expect("prerouting ::/0 rule");
+        assert!(pre_fakeip < pre_ignore_v6);
+        assert!(pre_ignore_v6 < pre_all_v6);
+
+        let out_fakeip = output_chain
+            .find("ip6 daddr { fd42:a159:f9f0:1ca::/64 } meta l4proto { tcp, udp } meta mark set")
+            .expect("output fakeip v6 rule");
+        let out_ignore_v6 = output_chain
+            .find("ip6 daddr { fd00::/8, fe80::/10 } accept")
+            .expect("output ignore v6");
+        assert!(out_fakeip < out_ignore_v6);
+
+        // IPv4 fakeip equal to an ignored CIDR (198.18.0.0/15=ignore with 198.18.0.0/15 fakeip)
+        let fakeip_v4 = "198.18.0.0/15".parse().unwrap();
+        let nm_v4 = NetworkManager::new(
+            fakeip_v4,
+            vec!["0.0.0.0/0".parse().unwrap()],
+            vec![],
+            vec!["198.18.0.0/15".parse().unwrap()],
+            7080,
+            7080,
+            fwmark,
+            egress_mark,
+            vec!["eth0".to_string()],
+        );
+        let script_v4 = nm_v4.generate_nft_script();
+        let pre_v4 = script_v4
+            .split("chain prerouting {")
+            .nth(1)
+            .unwrap()
+            .split("chain output {")
+            .next()
+            .unwrap();
+        let out_v4 = script_v4.split("chain output {").nth(1).unwrap();
+
+        let pre_fakeip_v4 = pre_v4
+            .find("ip daddr { 198.18.0.0/15 } meta l4proto { tcp, udp } tproxy ip to :7080")
+            .expect("prerouting fakeip v4 rule");
+        let pre_ignore_v4 = pre_v4
+            .find("ip daddr { 198.18.0.0/15 } accept")
+            .expect("prerouting ignore v4");
+        assert!(pre_fakeip_v4 < pre_ignore_v4);
+
+        let out_fakeip_v4 = out_v4
+            .find("ip daddr { 198.18.0.0/15 } meta l4proto { tcp, udp } meta mark set")
+            .expect("output fakeip v4 rule");
+        let out_ignore_v4 = out_v4
+            .find("ip daddr { 198.18.0.0/15 } accept")
+            .expect("output ignore v4");
+        assert!(out_fakeip_v4 < out_ignore_v4);
     }
 }
