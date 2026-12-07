@@ -62,29 +62,79 @@ impl NetworkManager {
             .iter()
             .any(|cidr| cidr_covers(cidr, &self.fakeip_range));
 
-        let mut prerouting_v4 = Vec::new();
-        let mut prerouting_v6 = Vec::new();
+        // Prerouting CIDRs that need both TCP and UDP TPROXY: fakeip_range (always) + proxied IP CIDRs.
+        let mut prerouting_both_v4 = Vec::new();
+        let mut prerouting_both_v6 = Vec::new();
 
         if !fakeip_shadowed_by_ignore {
             match self.fakeip_range {
-                IpNet::V4(net) => prerouting_v4.push(IpNet::V4(net)),
-                IpNet::V6(net) => prerouting_v6.push(IpNet::V6(net)),
+                IpNet::V4(net) => prerouting_both_v4.push(IpNet::V4(net)),
+                IpNet::V6(net) => prerouting_both_v6.push(IpNet::V6(net)),
             }
         }
 
-        for cidr in &self.allowed_ip_cidrs {
+        for cidr in &self.output_ip_cidrs {
             if fakeip_shadowed_by_ignore && cidr == &self.fakeip_range {
                 continue;
             }
             match cidr {
                 IpNet::V4(net) => {
-                    if !prerouting_v4.contains(&IpNet::V4(*net)) {
-                        prerouting_v4.push(IpNet::V4(*net));
+                    if !prerouting_both_v4.contains(&IpNet::V4(*net)) {
+                        prerouting_both_v4.push(IpNet::V4(*net));
                     }
                 }
                 IpNet::V6(net) => {
-                    if !prerouting_v6.contains(&IpNet::V6(*net)) {
-                        prerouting_v6.push(IpNet::V6(*net));
+                    if !prerouting_both_v6.contains(&IpNet::V6(*net)) {
+                        prerouting_both_v6.push(IpNet::V6(*net));
+                    }
+                }
+            }
+        }
+
+        // Direct IP CIDRs (in allowed_ip_cidrs but not proxied in output_ip_cidrs):
+        // only TPROXY TCP in prerouting; UDP is forwarded natively by the kernel.
+        let mut prerouting_tcp_v4 = Vec::new();
+        let mut prerouting_tcp_v6 = Vec::new();
+        let mut prerouting_direct_udp_bypass_v4 = Vec::new();
+        let mut prerouting_direct_udp_bypass_v6 = Vec::new();
+
+        for cidr in &self.allowed_ip_cidrs {
+            if cidr == &self.fakeip_range || self.output_ip_cidrs.contains(cidr) {
+                continue;
+            }
+            let covered_by_proxied = self
+                .output_ip_cidrs
+                .iter()
+                .any(|p| p != cidr && cidr_covers(p, cidr));
+            let covers_more_specific_both = cidr_covers(cidr, &self.fakeip_range)
+                || self.output_ip_cidrs.iter().any(|p| cidr_covers(cidr, p));
+
+            if covered_by_proxied && !covers_more_specific_both {
+                match cidr {
+                    IpNet::V4(net) => {
+                        if !prerouting_direct_udp_bypass_v4.contains(&IpNet::V4(*net)) {
+                            prerouting_direct_udp_bypass_v4.push(IpNet::V4(*net));
+                        }
+                    }
+                    IpNet::V6(net) => {
+                        if !prerouting_direct_udp_bypass_v6.contains(&IpNet::V6(*net)) {
+                            prerouting_direct_udp_bypass_v6.push(IpNet::V6(*net));
+                        }
+                    }
+                }
+            }
+
+            if !covered_by_proxied {
+                match cidr {
+                    IpNet::V4(net) => {
+                        if !prerouting_tcp_v4.contains(&IpNet::V4(*net)) {
+                            prerouting_tcp_v4.push(IpNet::V4(*net));
+                        }
+                    }
+                    IpNet::V6(net) => {
+                        if !prerouting_tcp_v6.contains(&IpNet::V6(*net)) {
+                            prerouting_tcp_v6.push(IpNet::V6(*net));
+                        }
                     }
                 }
             }
@@ -198,8 +248,32 @@ impl NetworkManager {
             prerouting_rules.push(format!("        ip6 daddr {{ {} }} accept\n", v6_set));
         }
 
-        if !prerouting_v4.is_empty() {
-            let v4_set = prerouting_v4
+        if !prerouting_direct_udp_bypass_v4.is_empty() {
+            let v4_set = prerouting_direct_udp_bypass_v4
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            prerouting_rules.push(format!(
+                "        ip daddr {{ {} }} meta l4proto udp accept\n",
+                v4_set
+            ));
+        }
+
+        if !prerouting_direct_udp_bypass_v6.is_empty() {
+            let v6_set = prerouting_direct_udp_bypass_v6
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            prerouting_rules.push(format!(
+                "        ip6 daddr {{ {} }} meta l4proto udp accept\n",
+                v6_set
+            ));
+        }
+
+        if !prerouting_both_v4.is_empty() {
+            let v4_set = prerouting_both_v4
                 .iter()
                 .map(|c| c.to_string())
                 .collect::<Vec<_>>()
@@ -210,14 +284,38 @@ impl NetworkManager {
             ));
         }
 
-        if !prerouting_v6.is_empty() {
-            let v6_set = prerouting_v6
+        if !prerouting_both_v6.is_empty() {
+            let v6_set = prerouting_both_v6
                 .iter()
                 .map(|c| c.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
             prerouting_rules.push(format!(
                 "        {}fib daddr type != local ip6 daddr {{ {} }} meta l4proto {{ tcp, udp }} tproxy ip6 to :{} meta mark set {} accept\n",
+                iif_clause, v6_set, self.listen_port, nft_set_mark_expr
+            ));
+        }
+
+        if !prerouting_tcp_v4.is_empty() {
+            let v4_set = prerouting_tcp_v4
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            prerouting_rules.push(format!(
+                "        {}fib daddr type != local ip daddr {{ {} }} meta l4proto tcp tproxy ip to :{} meta mark set {} accept\n",
+                iif_clause, v4_set, self.listen_port, nft_set_mark_expr
+            ));
+        }
+
+        if !prerouting_tcp_v6.is_empty() {
+            let v6_set = prerouting_tcp_v6
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            prerouting_rules.push(format!(
+                "        {}fib daddr type != local ip6 daddr {{ {} }} meta l4proto tcp tproxy ip6 to :{} meta mark set {} accept\n",
                 iif_clause, v6_set, self.listen_port, nft_set_mark_expr
             ));
         }
@@ -700,8 +798,20 @@ mod tests {
         );
 
         let script = nm.generate_nft_script();
-        // Prerouting should have 0.0.0.0/0
-        assert!(script.contains("ip daddr { 0.0.0.0/0 } meta l4proto { tcp, udp } tproxy ip to :7080"));
+        let prerouting_chain = script
+            .split("chain prerouting {")
+            .nth(1)
+            .unwrap()
+            .split("chain output {")
+            .next()
+            .unwrap();
+        // Prerouting should TPROXY 0.0.0.0/0 (direct) for TCP only, not UDP
+        assert!(prerouting_chain.contains("ip daddr { 0.0.0.0/0 } meta l4proto tcp tproxy ip to :7080"));
+        assert!(!prerouting_chain.contains("ip daddr { 0.0.0.0/0 } meta l4proto { tcp, udp }"));
+        // Prerouting should still TPROXY IPv6 fakeip range for both TCP and UDP
+        assert!(prerouting_chain.contains(
+            "ip6 daddr { fd42:a159:f9f0:1ca::/64 } meta l4proto { tcp, udp } tproxy ip6 to :7080"
+        ));
         // Output chain should NOT have any IPv4 mark rule because 0.0.0.0/0 was direct
         let output_chain = script.split("chain output {").nth(1).unwrap();
         assert!(!output_chain.contains("ip daddr"));
@@ -785,8 +895,8 @@ mod tests {
             .find("ip6 daddr { fd00::/8, fe80::/10 } accept")
             .expect("prerouting ignore v6");
         let pre_all_v6 = prerouting_chain
-            .find("ip6 daddr { ::/0 } meta l4proto { tcp, udp } tproxy ip6 to :7080")
-            .expect("prerouting ::/0 rule");
+            .find("ip6 daddr { ::/0 } meta l4proto tcp tproxy ip6 to :7080")
+            .expect("prerouting ::/0 tcp-only rule");
         assert!(pre_fakeip < pre_ignore_v6);
         assert!(pre_ignore_v6 < pre_all_v6);
 
@@ -836,5 +946,93 @@ mod tests {
             .find("ip daddr { 198.18.0.0/15 } accept")
             .expect("output ignore v4");
         assert!(out_fakeip_v4 < out_ignore_v4);
+    }
+
+    #[test]
+    fn test_generate_nft_script_direct_udp_bypass_mixed_rules() {
+        let fakeip = "198.18.0.0/15".parse().unwrap();
+        let fwmark = FwMark::parse("0x8000/0x8000").unwrap();
+        let egress_mark = FwMark::parse("0x10000/0x10000").unwrap();
+
+        // Case 1: broad direct (0.0.0.0/0=direct) + specific proxied (1.1.1.0/24=socks5)
+        let nm1 = NetworkManager::new(
+            fakeip,
+            vec!["0.0.0.0/0".parse().unwrap(), "1.1.1.0/24".parse().unwrap()],
+            vec!["1.1.1.0/24".parse().unwrap()],
+            vec![],
+            7080,
+            7080,
+            fwmark.clone(),
+            egress_mark.clone(),
+            vec!["wg0".to_string()],
+        );
+        let script1 = nm1.generate_nft_script();
+        let pre1 = script1
+            .split("chain prerouting {")
+            .nth(1)
+            .unwrap()
+            .split("chain output {")
+            .next()
+            .unwrap();
+        assert!(pre1.contains(
+            "ip daddr { 198.18.0.0/15, 1.1.1.0/24 } meta l4proto { tcp, udp } tproxy ip to :7080"
+        ));
+        assert!(pre1.contains("ip daddr { 0.0.0.0/0 } meta l4proto tcp tproxy ip to :7080"));
+        assert!(!pre1.contains("meta l4proto udp accept"));
+
+        // Case 2: broad proxied (0.0.0.0/0=socks5) + specific direct (10.0.0.0/8=direct)
+        let nm2 = NetworkManager::new(
+            fakeip,
+            vec!["0.0.0.0/0".parse().unwrap(), "10.0.0.0/8".parse().unwrap()],
+            vec!["0.0.0.0/0".parse().unwrap()],
+            vec![],
+            7080,
+            7080,
+            fwmark.clone(),
+            egress_mark.clone(),
+            vec!["wg0".to_string()],
+        );
+        let script2 = nm2.generate_nft_script();
+        let pre2 = script2
+            .split("chain prerouting {")
+            .nth(1)
+            .unwrap()
+            .split("chain output {")
+            .next()
+            .unwrap();
+        let udp_bypass = pre2
+            .find("ip daddr { 10.0.0.0/8 } meta l4proto udp accept")
+            .expect("udp bypass for nested direct CIDR");
+        let proxied_tproxy = pre2
+            .find("ip daddr { 198.18.0.0/15, 0.0.0.0/0 } meta l4proto { tcp, udp } tproxy ip to :7080")
+            .expect("proxied tproxy rule");
+        assert!(udp_bypass < proxied_tproxy);
+
+        // Case 3: broad proxied (0.0.0.0/0=socks5) + mid direct (10.0.0.0/8=direct) + inner proxied (10.1.0.0/16=socks5)
+        // Must NOT emit early udp accept for 10.0.0.0/8 because it would shadow 10.1.0.0/16=socks5.
+        let nm3 = NetworkManager::new(
+            fakeip,
+            vec![
+                "0.0.0.0/0".parse().unwrap(),
+                "10.0.0.0/8".parse().unwrap(),
+                "10.1.0.0/16".parse().unwrap(),
+            ],
+            vec!["0.0.0.0/0".parse().unwrap(), "10.1.0.0/16".parse().unwrap()],
+            vec![],
+            7080,
+            7080,
+            fwmark,
+            egress_mark,
+            vec!["wg0".to_string()],
+        );
+        let script3 = nm3.generate_nft_script();
+        let pre3 = script3
+            .split("chain prerouting {")
+            .nth(1)
+            .unwrap()
+            .split("chain output {")
+            .next()
+            .unwrap();
+        assert!(!pre3.contains("ip daddr { 10.0.0.0/8 } meta l4proto udp accept"));
     }
 }

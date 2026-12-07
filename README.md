@@ -33,7 +33,7 @@ fitproxy \
     * `-` : main domain only. E.g. `-.example.com` matches `example.com` only, NOT `a.example.com`.
   * For IP CIDRs: e.g. `0.0.0.0/0=direct`, `::/0=socks5://127.0.0.1:1080`, or `192.168.0.0/16=reject`. When the TPROXY listen port receives a request whose destination IP is not a fake IP, it matches against IP rules (with longest-prefix match precedence). If accepted by an IP rule (and not matched by an IP reject rule), it forwards the original request directly or via proxy.
   * For UDP TPROXY: supports `direct` and `socks5` proxy targets (via SOCKS5 UDP ASSOCIATE). If a SOCKS5 target specifies `?udp=0` (or `?udp=false`), UDP requests matching that rule are rejected directly. HTTP proxy targets do not support UDP and will reject UDP requests.
-  * Allowed IP CIDRs are automatically included in `nftables` TPROXY `ip daddr` / `ip6 daddr` sets matching both `{ tcp, udp }`.
+  * Allowed IP CIDRs are automatically included in `nftables` TPROXY `ip daddr` / `ip6 daddr` sets: proxied IP rules (and `fakeip_range`) match `{ tcp, udp }`, while `direct` IP rules only TPROXY `tcp` in `prerouting` so direct UDP traffic is forwarded natively by the kernel without userspace TPROXY overhead.
   * An implicit fallback reject rule is always used at the end. At least 1 rule must be provided.
 
 * `--interface <interfaces>` : (Optional) Comma-separated list of network interfaces (e.g. `eth0` or `eth0,eth1`). If provided, the nftables prerouting TPROXY rule will only match traffic received on those interface(s) using `iifname { "eth0" }`.
