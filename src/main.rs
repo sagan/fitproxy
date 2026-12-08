@@ -12,6 +12,56 @@ use fitproxy::fakeip::FakeIpManager;
 use fitproxy::network::NetworkManager;
 use fitproxy::tproxy::TproxyServer;
 
+#[cfg(target_os = "linux")]
+fn raise_fd_limit() {
+    const TARGET_NOFILE: libc::rlim_t = 65536;
+    let mut rlim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
+        warn!(
+            "Failed to query RLIMIT_NOFILE: {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+
+    let mut effective_cur = rlim.rlim_cur;
+    if rlim.rlim_cur < TARGET_NOFILE {
+        // First try raising both soft and hard limits (works when privileged)
+        let desired_max = rlim.rlim_max.max(TARGET_NOFILE);
+        let new_rlim = libc::rlimit {
+            rlim_cur: TARGET_NOFILE.min(desired_max),
+            rlim_max: desired_max,
+        };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &new_rlim) } == 0 {
+            effective_cur = new_rlim.rlim_cur;
+        } else if rlim.rlim_cur < rlim.rlim_max {
+            // Fall back to raising soft limit up to existing hard limit
+            let fallback = libc::rlimit {
+                rlim_cur: TARGET_NOFILE.min(rlim.rlim_max),
+                rlim_max: rlim.rlim_max,
+            };
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &fallback) } == 0 {
+                effective_cur = fallback.rlim_cur;
+            }
+        }
+    }
+
+    info!(
+        "Open file descriptor limit (RLIMIT_NOFILE): soft={}, hard={}",
+        effective_cur,
+        rlim.rlim_max.max(effective_cur)
+    );
+    if effective_cur < 4096 {
+        warn!(
+            "RLIMIT_NOFILE ({}) is low for global gateway TPROXY; consider raising ulimit -n to at least 16384",
+            effective_cur
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize structured logging with RUST_LOG support (default to info)
@@ -21,6 +71,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     info!("Starting fitproxy...");
+    #[cfg(target_os = "linux")]
+    raise_fd_limit();
 
     let cli = CliArgs::parse();
     let config = match AppConfig::load_and_merge(cli) {
@@ -46,6 +98,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if !config.interfaces.is_empty() {
         info!("Matching TPROXY interfaces: {:?}", config.interfaces);
+    } else if allowed_cidrs.iter().any(|c| c.prefix_len() == 0) {
+        warn!(
+            "Catch-all IP TPROXY rule (0.0.0.0/0 or ::/0) is enabled without --interface; \
+             on a gateway with non-NAT routed subnets or IPv6, set --interface to LAN interface(s) \
+             to avoid intercepting WAN return traffic."
+        );
     }
     info!("Fake IP CIDR range: {}", config.fakeip_range);
     info!(
@@ -130,13 +188,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(config.egress_mark.mark),
     ));
 
-    // Periodic cache compaction task (every 30 minutes)
+    // Periodic cache compaction task (every 30 minutes, offloaded to blocking thread pool)
     let compactor_manager = fakeip_manager.clone();
     let compactor_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1800));
+        let period = Duration::from_secs(1800);
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             interval.tick().await;
-            compactor_manager.compact_cache();
+            let mgr = compactor_manager.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || mgr.compact_cache()).await {
+                warn!("Periodic cache compaction task failed: {}", e);
+            }
         }
     });
 

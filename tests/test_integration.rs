@@ -83,8 +83,9 @@ fn test_dns_server_query_handling() {
 
     let dns_server = DnsServer::new("127.0.0.1:0".parse().unwrap(), mgr.clone(), rules);
 
-    // 1. Query for allowed domain (A record)
+    // 1. Query for allowed domain (A record) with RD flag set
     let mut req1 = Packet::new_query(1001);
+    req1.set_flags(simple_dns::PacketFlag::RECURSION_DESIRED);
     req1.questions.push(Question::new(
         Name::new("allowed.com").unwrap(),
         QTYPE::TYPE(TYPE::A),
@@ -96,6 +97,8 @@ fn test_dns_server_query_handling() {
     let resp1 = Packet::parse(&resp1_bytes).expect("parse response");
 
     assert_eq!(resp1.id(), 1001);
+    assert!(resp1.has_flags(simple_dns::PacketFlag::RECURSION_DESIRED));
+    assert!(resp1.has_flags(simple_dns::PacketFlag::RECURSION_AVAILABLE));
     assert_eq!(resp1.answers.len(), 1);
     if let RData::A(a) = &resp1.answers[0].rdata {
         let fake_ip = IpAddr::V4(Ipv4Addr::from(a.address));

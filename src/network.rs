@@ -211,6 +211,8 @@ impl NetworkManager {
 
         let mut prerouting_rules = Vec::new();
         prerouting_rules.push(format!("        {}\n", nft_egress_exclude_expr));
+        prerouting_rules
+            .push("        fib daddr type { broadcast, multicast, anycast } accept\n".to_string());
 
         // Ensure fakeip_range is never shadowed by broader `ignore` IP rules (e.g. fd00::/8=ignore)
         if fakeip_shadowed_by_ignore {
@@ -323,6 +325,8 @@ impl NetworkManager {
         let mut output_rules = Vec::new();
         output_rules.push(format!("        {}\n", nft_egress_exclude_expr));
         output_rules.push("        ct direction reply accept\n".to_string());
+        output_rules
+            .push("        fib daddr type { broadcast, multicast, anycast } accept\n".to_string());
 
         if fakeip_shadowed_by_ignore {
             match self.fakeip_range {
@@ -746,6 +750,7 @@ mod tests {
 
         let script = nm.generate_nft_script();
         assert!(script.contains("meta mark and 0x10000 == 0x10000 accept"));
+        assert!(script.contains("fib daddr type { broadcast, multicast, anycast } accept"));
         assert!(script.contains("ct direction reply accept"));
         assert!(script.contains("iifname { \"eth0\", \"lo\" } fib daddr type != local ip daddr { 198.18.0.0/15, 0.0.0.0/0 } meta l4proto { tcp, udp } tproxy ip to :7080"));
         assert!(script.contains("ip daddr { 198.18.0.0/15, 0.0.0.0/0 } meta l4proto { tcp, udp } meta mark set"));

@@ -1,15 +1,39 @@
 use simple_dns::{
-    CLASS, Packet, QTYPE, ResourceRecord, TYPE,
+    CLASS, Packet, PacketFlag, QTYPE, ResourceRecord, TYPE,
     rdata::{A, AAAA, RData},
 };
+use socket2::{Domain, Protocol, Socket, Type};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{debug, error, info, warn};
 
 use crate::fakeip::FakeIpManager;
 use crate::rules::RuleSet;
+
+const DNS_TCP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const DNS_RESOURCE_BACKOFF: Duration = Duration::from_millis(50);
+const DNS_ERROR_BACKOFF: Duration = Duration::from_millis(10);
+
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    )
+}
+
+fn is_resource_exhaustion_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EMFILE) | Some(libc::ENFILE) | Some(libc::ENOBUFS) | Some(libc::ENOMEM)
+    )
+}
 
 pub struct DnsServer {
     listen_addr: SocketAddr,
@@ -26,9 +50,36 @@ impl DnsServer {
         }
     }
 
+    fn bind_udp(&self) -> io::Result<UdpSocket> {
+        let is_ipv6 = self.listen_addr.is_ipv6();
+        let domain = if is_ipv6 { Domain::IPV6 } else { Domain::IPV4 };
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        if is_ipv6 {
+            let _ = socket.set_only_v6(false);
+        }
+        socket.bind(&self.listen_addr.into())?;
+        UdpSocket::from_std(socket.into())
+    }
+
+    fn bind_tcp(&self) -> io::Result<TcpListener> {
+        let is_ipv6 = self.listen_addr.is_ipv6();
+        let domain = if is_ipv6 { Domain::IPV6 } else { Domain::IPV4 };
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        if is_ipv6 {
+            let _ = socket.set_only_v6(false);
+        }
+        socket.bind(&self.listen_addr.into())?;
+        socket.listen(1024)?;
+        TcpListener::from_std(socket.into())
+    }
+
     pub async fn run(self: Arc<Self>) -> std::io::Result<()> {
-        let udp_socket = UdpSocket::bind(self.listen_addr).await?;
-        let tcp_listener = TcpListener::bind(self.listen_addr).await?;
+        let udp_socket = self.bind_udp()?;
+        let tcp_listener = self.bind_tcp()?;
         info!("DNS server listening on UDP and TCP {}", self.listen_addr);
 
         let this_udp = self.clone();
@@ -69,9 +120,13 @@ impl DnsServer {
                         }
                     }
                 }
+                Err(e) if is_resource_exhaustion_error(&e) => {
+                    error!("DNS UDP recv resource exhaustion: {}; backing off", e);
+                    tokio::time::sleep(DNS_RESOURCE_BACKOFF).await;
+                }
                 Err(e) => {
-                    error!("DNS UDP recv error: {}", e);
-                    break;
+                    warn!("DNS UDP recv error: {}; continuing", e);
+                    tokio::time::sleep(DNS_ERROR_BACKOFF).await;
                 }
             }
         }
@@ -81,37 +136,64 @@ impl DnsServer {
         loop {
             match listener.accept().await {
                 Ok((mut stream, _peer)) => {
+                    let _ = stream.set_nodelay(true);
                     let this = self.clone_self();
                     tokio::spawn(async move {
                         let mut len_buf = [0u8; 2];
                         loop {
-                            if stream.read_exact(&mut len_buf).await.is_err() {
+                            let read_len = tokio::time::timeout(
+                                DNS_TCP_IO_TIMEOUT,
+                                stream.read_exact(&mut len_buf),
+                            )
+                            .await;
+                            if !matches!(read_len, Ok(Ok(_))) {
                                 break;
                             }
                             let msg_len = u16::from_be_bytes(len_buf) as usize;
-                            if msg_len > 65535 || msg_len == 0 {
+                            if msg_len == 0 {
                                 break;
                             }
                             let mut msg_buf = vec![0u8; msg_len];
-                            if stream.read_exact(&mut msg_buf).await.is_err() {
+                            let read_msg = tokio::time::timeout(
+                                DNS_TCP_IO_TIMEOUT,
+                                stream.read_exact(&mut msg_buf),
+                            )
+                            .await;
+                            if !matches!(read_msg, Ok(Ok(_))) {
                                 break;
                             }
 
                             if let Some(resp_bytes) = this.handle_query(&msg_buf) {
-                                let resp_len = resp_bytes.len() as u16;
-                                if stream.write_all(&resp_len.to_be_bytes()).await.is_err() {
+                                if resp_bytes.len() > u16::MAX as usize {
                                     break;
                                 }
-                                if stream.write_all(&resp_bytes).await.is_err() {
+                                let resp_len = resp_bytes.len() as u16;
+                                let write_res =
+                                    tokio::time::timeout(DNS_TCP_IO_TIMEOUT, async {
+                                        stream.write_all(&resp_len.to_be_bytes()).await?;
+                                        stream.write_all(&resp_bytes).await
+                                    })
+                                    .await;
+                                if !matches!(write_res, Ok(Ok(()))) {
                                     break;
                                 }
                             }
                         }
                     });
                 }
+                Err(e) if is_transient_accept_error(&e) => {
+                    debug!("Transient DNS TCP accept error: {}", e);
+                }
+                Err(e) if is_resource_exhaustion_error(&e) => {
+                    error!(
+                        "DNS TCP accept resource exhaustion (check ulimit -n): {}; backing off",
+                        e
+                    );
+                    tokio::time::sleep(DNS_RESOURCE_BACKOFF).await;
+                }
                 Err(e) => {
-                    error!("DNS TCP accept error: {}", e);
-                    break;
+                    warn!("DNS TCP accept error: {}; continuing", e);
+                    tokio::time::sleep(DNS_ERROR_BACKOFF).await;
                 }
             }
         }
@@ -136,7 +218,11 @@ impl DnsServer {
 
         let mut reply = Packet::new_reply(req.id());
         reply.questions = req.questions.clone();
-        reply.set_flags(simple_dns::PacketFlag::RECURSION_AVAILABLE);
+        let mut flags = PacketFlag::RECURSION_AVAILABLE;
+        if req.has_flags(PacketFlag::RECURSION_DESIRED) {
+            flags |= PacketFlag::RECURSION_DESIRED;
+        }
+        reply.set_flags(flags);
 
         for question in &req.questions {
             let qname = question.qname.to_string();

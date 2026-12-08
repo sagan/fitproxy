@@ -254,7 +254,11 @@ impl AppConfig {
             .parse()
             .map_err(|e| format!("Invalid fake IP range '{}': {}", fakeip_range_str, e))?;
 
-        let prefer_ipv6 = matches!(fakeip_range, IpNet::V6(_));
+        let has_ipv6_ip_rules = rule_set
+            .allowed_ip_cidrs()
+            .iter()
+            .any(|c| matches!(c, IpNet::V6(_)));
+        let prefer_ipv6 = matches!(fakeip_range, IpNet::V6(_)) || has_ipv6_ip_rules;
 
         // Static fake IPs
         let mut static_fakeips = HashMap::new();
@@ -445,5 +449,30 @@ mod tests {
         assert_eq!(f4.mask, None);
         assert_eq!(f4.to_ip_rule_str(), "0x1");
         assert_eq!(f4.to_nft_set_expr(), "0x1");
+    }
+
+    #[test]
+    fn test_dual_stack_listener_selected_when_ipv6_rule_present() {
+        let cli = CliArgs::parse_from([
+            "fitproxy",
+            "--rule",
+            "0.0.0.0/0=direct",
+            "--rule",
+            "::/0=direct",
+            "--no-network-setup",
+        ]);
+        let cfg = AppConfig::load_and_merge(cli).unwrap();
+        assert!(cfg.listen_addr.is_ipv6());
+        assert_eq!(cfg.listen_addr.port(), 7080);
+
+        // IPv4-only rules + IPv4 fakeip range stays IPv4
+        let cli_v4 = CliArgs::parse_from([
+            "fitproxy",
+            "--rule",
+            "0.0.0.0/0=direct",
+            "--no-network-setup",
+        ]);
+        let cfg_v4 = AppConfig::load_and_merge(cli_v4).unwrap();
+        assert!(cfg_v4.listen_addr.is_ipv4());
     }
 }

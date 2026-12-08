@@ -5,15 +5,61 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tracing::{debug, error, info, warn};
 
 use crate::fakeip::FakeIpManager;
 use crate::outbound::{
-    decode_socks5_udp_packet, encode_socks5_udp_packet, handle_direct, handle_http_proxy,
-    handle_socks5_proxy, socks5_udp_associate,
+    DNS_LOOKUP_TIMEOUT, configure_tcp_stream, decode_socks5_udp_packet, encode_socks5_udp_packet,
+    handle_direct, handle_http_proxy, handle_socks5_proxy, socks5_udp_associate,
 };
 use crate::rules::{RuleSet, Target};
+
+const MAX_UDP_SESSIONS: usize = 4096;
+const ACCEPT_RESOURCE_BACKOFF: Duration = Duration::from_millis(50);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(10);
+
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    )
+}
+
+fn is_resource_exhaustion_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EMFILE) | Some(libc::ENFILE) | Some(libc::ENOBUFS) | Some(libc::ENOMEM)
+    )
+}
+
+fn is_expected_relay_close(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::NotConnected
+    )
+}
+
+fn log_tcp_outbound_error(kind: &str, target_host: &str, dst_port: u16, err: &io::Error) {
+    if is_expected_relay_close(err) {
+        debug!(
+            "{} closed for {}:{}: {}",
+            kind, target_host, dst_port, err
+        );
+    } else {
+        warn!(
+            "{} failed for {}:{}: {}",
+            kind, target_host, dst_port, err
+        );
+    }
+}
 
 pub struct TproxyServer {
     listen_addr: SocketAddr,
@@ -41,18 +87,19 @@ impl TproxyServer {
     }
 
     pub async fn run(self: Arc<Self>) -> io::Result<()> {
+        let std_listener = self.create_transparent_listener()?;
+        let tcp_listener = TcpListener::from_std(std_listener)?;
+        let std_udp_socket = self.create_transparent_udp_listener()?;
+        let udp_socket = UdpSocket::from_std(std_udp_socket)?;
+
         let this_tcp = self.clone();
         let tcp_task = tokio::spawn(async move {
-            if let Err(e) = this_tcp.run_tcp().await {
-                error!("TPROXY TCP server error: {}", e);
-            }
+            this_tcp.run_tcp(tcp_listener).await;
         });
 
         let this_udp = self.clone();
         let udp_task = tokio::spawn(async move {
-            if let Err(e) = this_udp.run_udp().await {
-                error!("TPROXY UDP server error: {}", e);
-            }
+            this_udp.run_udp(udp_socket).await;
         });
 
         tokio::select! {
@@ -70,14 +117,13 @@ impl TproxyServer {
         Ok(())
     }
 
-    async fn run_tcp(&self) -> io::Result<()> {
-        let std_listener = self.create_transparent_listener()?;
-        let listener = TcpListener::from_std(std_listener)?;
+    async fn run_tcp(&self, listener: TcpListener) {
         info!("TPROXY TCP server listening on {}", self.listen_addr);
 
         loop {
             match listener.accept().await {
                 Ok((stream, peer_addr)) => {
+                    configure_tcp_stream(&stream);
                     let fakeip_mgr = self.fakeip_manager.clone();
                     let rules = self.rules.clone();
                     let egress_mark = self.egress_mark;
@@ -86,16 +132,25 @@ impl TproxyServer {
                             .await;
                     });
                 }
+                Err(e) if is_transient_accept_error(&e) => {
+                    debug!("Transient TPROXY TCP accept error: {}", e);
+                }
+                Err(e) if is_resource_exhaustion_error(&e) => {
+                    error!(
+                        "TPROXY TCP accept resource exhaustion (check ulimit -n): {}; backing off",
+                        e
+                    );
+                    tokio::time::sleep(ACCEPT_RESOURCE_BACKOFF).await;
+                }
                 Err(e) => {
                     error!("TPROXY TCP accept error: {}", e);
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                 }
             }
         }
     }
 
-    async fn run_udp(&self) -> io::Result<()> {
-        let std_socket = self.create_transparent_udp_listener()?;
-        let socket = UdpSocket::from_std(std_socket)?;
+    async fn run_udp(&self, socket: UdpSocket) {
         info!("TPROXY UDP server listening on {}", self.listen_addr);
 
         let sessions: UdpSessionMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
@@ -113,7 +168,9 @@ impl TproxyServer {
 
         let mut buf = vec![0u8; 65535];
         loop {
-            if socket.readable().await.is_err() {
+            if let Err(e) = socket.readable().await {
+                warn!("TPROXY UDP readiness wait error: {}", e);
+                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                 continue;
             }
 
@@ -123,8 +180,14 @@ impl TproxyServer {
                 }) {
                 Ok(res) => res,
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) if is_resource_exhaustion_error(&e) => {
+                    error!("TPROXY UDP recv resource exhaustion: {}; backing off", e);
+                    tokio::time::sleep(ACCEPT_RESOURCE_BACKOFF).await;
+                    continue;
+                }
                 Err(e) => {
                     error!("TPROXY UDP recv error: {}", e);
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     continue;
                 }
             };
@@ -216,11 +279,25 @@ impl TproxyServer {
                 );
             }
             Target::Direct => {
+                {
+                    let mut map = sessions.lock();
+                    if map.len() >= MAX_UDP_SESSIONS {
+                        map.retain(|_, tx| !tx.is_closed());
+                        if map.len() >= MAX_UDP_SESSIONS {
+                            warn!(
+                                "UDP session limit ({}) reached; dropping new session {} -> {}",
+                                MAX_UDP_SESSIONS, peer_addr, orig_dst
+                            );
+                            return;
+                        }
+                    }
+                }
+
                 let reply_socket =
                     match create_transparent_reply_socket(orig_dst, peer_addr, self.egress_mark) {
                         Ok(s) => Arc::new(s),
                         Err(e) => {
-                            debug!(
+                            warn!(
                                 "Failed to create transparent UDP reply socket for {} -> {}: {}",
                                 orig_dst, peer_addr, e
                             );
@@ -240,13 +317,16 @@ impl TproxyServer {
 
                 let fakeip_mgr = self.fakeip_manager.clone();
                 let egress_mark = self.egress_mark;
+                let sessions_cleanup = sessions.clone();
                 tokio::spawn(async move {
-                    if is_fake {
-                        fakeip_mgr.inc_conn(&dst_ip);
-                    }
+                    let _conn_guard = is_fake.then(|| fakeip_mgr.track_conn(&dst_ip));
                     run_direct_udp_session(rx, reply_socket, direct_target, egress_mark).await;
-                    if is_fake {
-                        fakeip_mgr.dec_conn(&dst_ip);
+                    let mut map = sessions_cleanup.lock();
+                    if map
+                        .get(&(peer_addr, orig_dst))
+                        .is_some_and(|sender| sender.is_closed())
+                    {
+                        map.remove(&(peer_addr, orig_dst));
                     }
                 });
             }
@@ -254,11 +334,25 @@ impl TproxyServer {
                 addr: proxy_addr,
                 udp: true,
             } => {
+                {
+                    let mut map = sessions.lock();
+                    if map.len() >= MAX_UDP_SESSIONS {
+                        map.retain(|_, tx| !tx.is_closed());
+                        if map.len() >= MAX_UDP_SESSIONS {
+                            warn!(
+                                "UDP session limit ({}) reached; dropping new session {} -> {}",
+                                MAX_UDP_SESSIONS, peer_addr, orig_dst
+                            );
+                            return;
+                        }
+                    }
+                }
+
                 let reply_socket =
                     match create_transparent_reply_socket(orig_dst, peer_addr, self.egress_mark) {
                         Ok(s) => Arc::new(s),
                         Err(e) => {
-                            debug!(
+                            warn!(
                                 "Failed to create transparent UDP reply socket for {} -> {}: {}",
                                 orig_dst, peer_addr, e
                             );
@@ -272,10 +366,9 @@ impl TproxyServer {
 
                 let fakeip_mgr = self.fakeip_manager.clone();
                 let egress_mark = self.egress_mark;
+                let sessions_cleanup = sessions.clone();
                 tokio::spawn(async move {
-                    if is_fake {
-                        fakeip_mgr.inc_conn(&dst_ip);
-                    }
+                    let _conn_guard = is_fake.then(|| fakeip_mgr.track_conn(&dst_ip));
                     run_socks5_udp_session(
                         rx,
                         reply_socket,
@@ -285,8 +378,12 @@ impl TproxyServer {
                         egress_mark,
                     )
                     .await;
-                    if is_fake {
-                        fakeip_mgr.dec_conn(&dst_ip);
+                    let mut map = sessions_cleanup.lock();
+                    if map
+                        .get(&(peer_addr, orig_dst))
+                        .is_some_and(|sender| sender.is_closed())
+                    {
+                        map.remove(&(peer_addr, orig_dst));
                     }
                 });
             }
@@ -367,38 +464,53 @@ impl TproxyServer {
             let fd = socket.as_raw_fd();
             let opt: libc::c_int = 1;
             unsafe {
-                let _ = libc::setsockopt(
+                let ret_v4 = libc::setsockopt(
                     fd,
                     libc::SOL_IP,
                     libc::IP_TRANSPARENT,
                     &opt as *const _ as *const libc::c_void,
                     std::mem::size_of_val(&opt) as libc::socklen_t,
                 );
-                if is_ipv6 {
-                    let _ = libc::setsockopt(
+                let ret_v6 = if is_ipv6 {
+                    libc::setsockopt(
                         fd,
                         libc::SOL_IPV6,
                         libc::IPV6_TRANSPARENT,
                         &opt as *const _ as *const libc::c_void,
                         std::mem::size_of_val(&opt) as libc::socklen_t,
+                    )
+                } else {
+                    0
+                };
+                if ret_v4 != 0 && ret_v6 != 0 {
+                    let err = io::Error::last_os_error();
+                    warn!(
+                        "Failed to set IP_TRANSPARENT on UDP socket (CAP_NET_ADMIN required): {}. Continuing anyway...",
+                        err
                     );
                 }
 
-                let _ = libc::setsockopt(
+                let ret_orig_v4 = libc::setsockopt(
                     fd,
                     libc::SOL_IP,
                     libc::IP_RECVORIGDSTADDR,
                     &opt as *const _ as *const libc::c_void,
                     std::mem::size_of_val(&opt) as libc::socklen_t,
                 );
-                if is_ipv6 {
-                    let _ = libc::setsockopt(
+                let ret_orig_v6 = if is_ipv6 {
+                    libc::setsockopt(
                         fd,
                         libc::SOL_IPV6,
                         libc::IPV6_RECVORIGDSTADDR,
                         &opt as *const _ as *const libc::c_void,
                         std::mem::size_of_val(&opt) as libc::socklen_t,
-                    );
+                    )
+                } else {
+                    0
+                };
+                if ret_orig_v4 != 0 && ret_orig_v6 != 0 {
+                    let err = io::Error::last_os_error();
+                    warn!("Failed to set IP_RECVORIGDSTADDR on UDP socket: {}", err);
                 }
 
                 let _ = libc::setsockopt(
@@ -473,49 +585,25 @@ async fn handle_tcp_connection(
             );
         }
         Target::Direct => {
-            if is_fake {
-                fakeip_manager.inc_conn(&dst_ip);
-            }
+            let _conn_guard = is_fake.then(|| fakeip_manager.track_conn(&dst_ip));
             if let Err(e) = handle_direct(stream, &target_host, dst_port, egress_mark).await {
-                debug!(
-                    "Direct outbound error for {}:{}: {}",
-                    target_host, dst_port, e
-                );
-            }
-            if is_fake {
-                fakeip_manager.dec_conn(&dst_ip);
+                log_tcp_outbound_error("Direct outbound", &target_host, dst_port, &e);
             }
         }
         Target::Http(proxy) => {
-            if is_fake {
-                fakeip_manager.inc_conn(&dst_ip);
-            }
+            let _conn_guard = is_fake.then(|| fakeip_manager.track_conn(&dst_ip));
             if let Err(e) =
                 handle_http_proxy(stream, &proxy, &target_host, dst_port, egress_mark).await
             {
-                debug!(
-                    "HTTP proxy outbound error for {}:{}: {}",
-                    target_host, dst_port, e
-                );
-            }
-            if is_fake {
-                fakeip_manager.dec_conn(&dst_ip);
+                log_tcp_outbound_error("HTTP proxy outbound", &target_host, dst_port, &e);
             }
         }
         Target::Socks5 { addr: proxy, .. } => {
-            if is_fake {
-                fakeip_manager.inc_conn(&dst_ip);
-            }
+            let _conn_guard = is_fake.then(|| fakeip_manager.track_conn(&dst_ip));
             if let Err(e) =
                 handle_socks5_proxy(stream, &proxy, &target_host, dst_port, egress_mark).await
             {
-                debug!(
-                    "SOCKS5 proxy outbound error for {}:{}: {}",
-                    target_host, dst_port, e
-                );
-            }
-            if is_fake {
-                fakeip_manager.dec_conn(&dst_ip);
+                log_tcp_outbound_error("SOCKS5 proxy outbound", &target_host, dst_port, &e);
             }
         }
     }
@@ -542,32 +630,59 @@ async fn run_direct_udp_session(
     target: DirectUdpTarget,
     egress_mark: Option<u32>,
 ) {
-    let real_dst = match target {
-        DirectUdpTarget::Addr(addr) => addr,
+    let candidate_addrs: Vec<SocketAddr> = match target {
+        DirectUdpTarget::Addr(addr) => vec![addr],
         DirectUdpTarget::Domain(host, port) => {
-            match tokio::net::lookup_host((host.as_str(), port)).await {
-                Ok(mut addrs) => match addrs.next() {
-                    Some(a) => a,
-                    None => {
-                        debug!("No addresses found for direct UDP target {}", host);
+            match tokio::time::timeout(
+                DNS_LOOKUP_TIMEOUT,
+                tokio::net::lookup_host((host.as_str(), port)),
+            )
+            .await
+            {
+                Ok(Ok(addrs)) => {
+                    let list: Vec<SocketAddr> = addrs.collect();
+                    if list.is_empty() {
+                        warn!("No addresses found for direct UDP target {}", host);
                         return;
                     }
-                },
-                Err(e) => {
-                    debug!("DNS lookup failed for direct UDP target {}: {}", host, e);
+                    list
+                }
+                Ok(Err(e)) => {
+                    warn!("DNS lookup failed for direct UDP target {}: {}", host, e);
+                    return;
+                }
+                Err(_) => {
+                    warn!("DNS lookup timed out for direct UDP target {}", host);
                     return;
                 }
             }
         }
     };
 
-    let outbound_socket = match create_direct_outbound_socket(real_dst, egress_mark) {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            debug!(
-                "Failed to create direct outbound UDP socket to {}: {}",
-                real_dst, e
-            );
+    let mut outbound_socket = None;
+    let mut last_err = None;
+    for real_dst in candidate_addrs {
+        match create_direct_outbound_socket(real_dst, egress_mark) {
+            Ok(s) => {
+                outbound_socket = Some(Arc::new(s));
+                break;
+            }
+            Err(e) => {
+                debug!(
+                    "Failed to create direct outbound UDP socket to {}: {}",
+                    real_dst, e
+                );
+                last_err = Some(e);
+            }
+        }
+    }
+
+    let outbound_socket = match outbound_socket {
+        Some(s) => s,
+        None => {
+            if let Some(e) = last_err {
+                warn!("Failed to create direct outbound UDP socket: {}", e);
+            }
             return;
         }
     };
@@ -641,10 +756,18 @@ async fn relay_direct_udp(
             res = outbound_socket.recv(&mut recv_buf) => {
                 match res {
                     Ok(n) => {
-                        if let Err(e) = reply_socket.send(&recv_buf[..n]).await {
-                            debug!("Direct UDP reply_socket send error: {}", e);
+                        match reply_socket.send(&recv_buf[..n]).await {
+                            Ok(_) => {
+                                sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                            }
+                            Err(e) if is_transient_udp_error(&e) => {
+                                debug!("Transient direct UDP reply_socket send error: {}", e);
+                            }
+                            Err(e) => {
+                                debug!("Direct UDP reply_socket send error: {}", e);
+                                break;
+                            }
                         }
-                        sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     }
                     Err(e) if is_transient_udp_error(&e) => {
                         debug!("Transient direct UDP outbound recv error: {}", e);
@@ -673,7 +796,7 @@ async fn run_socks5_udp_session(
     let assoc = match socks5_udp_associate(&proxy_addr, egress_mark).await {
         Ok(a) => a,
         Err(e) => {
-            debug!(
+            warn!(
                 "Failed to establish SOCKS5 UDP ASSOCIATE with {}: {}",
                 proxy_addr, e
             );
@@ -684,7 +807,7 @@ async fn run_socks5_udp_session(
     let outbound_socket = match create_direct_outbound_socket(assoc.relay_addr, egress_mark) {
         Ok(s) => Arc::new(s),
         Err(e) => {
-            debug!(
+            warn!(
                 "Failed to connect to SOCKS5 relay endpoint {}: {}",
                 assoc.relay_addr, e
             );
@@ -692,11 +815,11 @@ async fn run_socks5_udp_session(
         }
     };
 
-    let _tcp_stream = assoc.tcp_stream;
     relay_socks5_udp(
         rx,
         reply_socket,
         outbound_socket,
+        Some(assoc.tcp_stream),
         &target_host,
         target_port,
         Duration::from_secs(60),
@@ -708,12 +831,14 @@ async fn relay_socks5_udp(
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     reply_socket: Arc<UdpSocket>,
     outbound_socket: Arc<UdpSocket>,
+    mut control_tcp: Option<TcpStream>,
     target_host: &str,
     target_port: u16,
     idle_timeout: Duration,
 ) {
     let mut client_buf = vec![0u8; 65535];
     let mut recv_buf = vec![0u8; 65535];
+    let mut tcp_buf = [0u8; 16];
     let sleep = tokio::time::sleep(idle_timeout);
     tokio::pin!(sleep);
     let mut rx_open = true;
@@ -777,10 +902,18 @@ async fn relay_socks5_udp(
                 match res {
                     Ok(n) => {
                         if let Ok((data, _)) = decode_socks5_udp_packet(&recv_buf[..n]) {
-                            if let Err(e) = reply_socket.send(data).await {
-                                debug!("SOCKS5 UDP reply_socket send error: {}", e);
+                            match reply_socket.send(data).await {
+                                Ok(_) => {
+                                    sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                                }
+                                Err(e) if is_transient_udp_error(&e) => {
+                                    debug!("Transient SOCKS5 UDP reply_socket send error: {}", e);
+                                }
+                                Err(e) => {
+                                    debug!("SOCKS5 UDP reply_socket send error: {}", e);
+                                    break;
+                                }
                             }
-                            sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                         }
                     }
                     Err(e) if is_transient_udp_error(&e) => {
@@ -788,6 +921,27 @@ async fn relay_socks5_udp(
                     }
                     Err(e) => {
                         debug!("SOCKS5 UDP outbound recv error: {}", e);
+                        break;
+                    }
+                }
+            }
+            // Per RFC 1928, a SOCKS5 UDP association terminates when its TCP control stream closes.
+            res = async {
+                match control_tcp.as_mut() {
+                    Some(stream) => stream.read(&mut tcp_buf).await,
+                    None => std::future::pending().await,
+                }
+            }, if control_tcp.is_some() => {
+                match res {
+                    Ok(0) => {
+                        debug!("SOCKS5 UDP control TCP connection closed by proxy; ending session");
+                        break;
+                    }
+                    Ok(_) => {
+                        // Unexpected data on control stream; ignore and keep monitoring
+                    }
+                    Err(e) => {
+                        debug!("SOCKS5 UDP control TCP connection error: {}; ending session", e);
                         break;
                     }
                 }
@@ -848,13 +1002,20 @@ fn create_transparent_reply_socket(
         if let Some(mark) = egress_mark {
             let val: libc::c_int = mark as libc::c_int;
             unsafe {
-                let _ = libc::setsockopt(
+                let ret = libc::setsockopt(
                     fd,
                     libc::SOL_SOCKET,
                     libc::SO_MARK,
                     &val as *const _ as *const libc::c_void,
                     std::mem::size_of_val(&val) as libc::socklen_t,
                 );
+                if ret != 0 {
+                    let err = io::Error::last_os_error();
+                    warn!(
+                        "Failed to set SO_MARK 0x{:x} on transparent UDP reply socket: {}",
+                        mark, err
+                    );
+                }
             }
         }
     }
@@ -883,13 +1044,20 @@ fn create_direct_outbound_socket(
         let fd = socket.as_raw_fd();
         let val: libc::c_int = mark as libc::c_int;
         unsafe {
-            let _ = libc::setsockopt(
+            let ret = libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_MARK,
                 &val as *const _ as *const libc::c_void,
                 std::mem::size_of_val(&val) as libc::socklen_t,
             );
+            if ret != 0 {
+                let err = io::Error::last_os_error();
+                warn!(
+                    "Failed to set SO_MARK 0x{:x} on egress UDP socket: {}",
+                    mark, err
+                );
+            }
         }
     }
 
@@ -1136,6 +1304,7 @@ mod tests {
                 rx,
                 reply_arc,
                 outbound_arc,
+                None,
                 "34.117.59.81",
                 443,
                 Duration::from_secs(5),
@@ -1163,6 +1332,41 @@ mod tests {
 
         relay_server_task.await.unwrap();
         session_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_relay_socks5_udp_exits_when_control_tcp_closes() {
+        let ctrl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_addr = ctrl_listener.local_addr().unwrap();
+
+        let reply_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let outbound_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let (ctrl_client, ctrl_server_res) =
+            tokio::join!(TcpStream::connect(ctrl_addr), ctrl_listener.accept());
+        let ctrl_client = ctrl_client.unwrap();
+        let (ctrl_server, _) = ctrl_server_res.unwrap();
+
+        let (_tx, rx) = tokio::sync::mpsc::channel(4);
+        let session_task = tokio::spawn(async move {
+            relay_socks5_udp(
+                rx,
+                Arc::new(reply_sock),
+                Arc::new(outbound_sock),
+                Some(ctrl_client),
+                "1.1.1.1",
+                443,
+                Duration::from_secs(60),
+            )
+            .await;
+        });
+
+        // Closing the SOCKS5 control TCP connection should immediately end the UDP session
+        drop(ctrl_server);
+        tokio::time::timeout(Duration::from_secs(2), session_task)
+            .await
+            .expect("UDP session did not exit after SOCKS5 control TCP close")
+            .unwrap();
     }
 
     #[tokio::test]

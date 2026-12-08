@@ -1,10 +1,10 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::debug;
 
-use crate::outbound::connect_tcp;
+use crate::outbound::{DNS_LOOKUP_TIMEOUT, PROXY_HANDSHAKE_TIMEOUT, connect_tcp, relay_tcp};
 
 pub struct Socks5UdpAssociation {
     pub tcp_stream: TcpStream,
@@ -18,94 +18,108 @@ pub async fn socks5_udp_associate(
     debug!("Starting SOCKS5 UDP ASSOCIATE with {}", proxy_addr);
     let mut proxy_stream = connect_tcp(proxy_addr, egress_mark).await?;
 
-    // 1. Client Greeting: VER=5, NMETHODS=1, METHOD=0 (No Auth)
-    proxy_stream.write_all(&[0x05, 0x01, 0x00]).await?;
+    let relay_addr = tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, async {
+        // 1. Client Greeting: VER=5, NMETHODS=1, METHOD=0 (No Auth)
+        proxy_stream.write_all(&[0x05, 0x01, 0x00]).await?;
 
-    // 2. Server Choice
-    let mut greeting_resp = [0u8; 2];
-    proxy_stream.read_exact(&mut greeting_resp).await?;
-    if greeting_resp[0] != 0x05 || greeting_resp[1] != 0x00 {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("SOCKS5 proxy rejected authentication: {:?}", greeting_resp),
-        ));
-    }
+        // 2. Server Choice
+        let mut greeting_resp = [0u8; 2];
+        proxy_stream.read_exact(&mut greeting_resp).await?;
+        if greeting_resp[0] != 0x05 || greeting_resp[1] != 0x00 {
+            return Err(io::Error::other(format!(
+                "SOCKS5 proxy rejected authentication: {:?}",
+                greeting_resp
+            )));
+        }
 
-    // 3. UDP ASSOCIATE Request: VER=5, CMD=3, RSV=0, ATYP=1, 0.0.0.0:0
-    proxy_stream
-        .write_all(&[0x05, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-        .await?;
+        // 3. UDP ASSOCIATE Request: VER=5, CMD=3, RSV=0, ATYP=1, 0.0.0.0:0
+        proxy_stream
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+            .await?;
 
-    // 4. Server Reply
-    let mut reply_hdr = [0u8; 4];
-    proxy_stream.read_exact(&mut reply_hdr).await?;
-    if reply_hdr[0] != 0x05 || reply_hdr[1] != 0x00 {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
+        // 4. Server Reply
+        let mut reply_hdr = [0u8; 4];
+        proxy_stream.read_exact(&mut reply_hdr).await?;
+        if reply_hdr[0] != 0x05 || reply_hdr[1] != 0x00 {
+            return Err(io::Error::other(format!(
                 "SOCKS5 proxy UDP ASSOCIATE failed with REP: {:#04x}",
                 reply_hdr[1]
-            ),
-        ));
-    }
+            )));
+        }
 
-    let default_ip = proxy_stream.peer_addr()?.ip();
+        let default_ip = proxy_stream.peer_addr()?.ip();
 
-    let relay_addr = match reply_hdr[3] {
-        0x01 => {
-            // IPv4: 4 bytes IP + 2 bytes port
-            let mut addr_buf = [0u8; 6];
-            proxy_stream.read_exact(&mut addr_buf).await?;
-            let ip = Ipv4Addr::new(addr_buf[0], addr_buf[1], addr_buf[2], addr_buf[3]);
-            let port = u16::from_be_bytes([addr_buf[4], addr_buf[5]]);
-            if ip.is_unspecified() {
-                SocketAddr::from((default_ip, port))
-            } else {
-                SocketAddr::from((IpAddr::V4(ip), port))
+        let relay_addr = match reply_hdr[3] {
+            0x01 => {
+                // IPv4: 4 bytes IP + 2 bytes port
+                let mut addr_buf = [0u8; 6];
+                proxy_stream.read_exact(&mut addr_buf).await?;
+                let ip = Ipv4Addr::new(addr_buf[0], addr_buf[1], addr_buf[2], addr_buf[3]);
+                let port = u16::from_be_bytes([addr_buf[4], addr_buf[5]]);
+                if ip.is_unspecified() {
+                    SocketAddr::from((default_ip, port))
+                } else {
+                    SocketAddr::from((IpAddr::V4(ip), port))
+                }
             }
-        }
-        0x03 => {
-            // Domain: 1 byte len + len bytes domain + 2 bytes port
-            let mut len_buf = [0u8; 1];
-            proxy_stream.read_exact(&mut len_buf).await?;
-            let mut domain_buf = vec![0u8; len_buf[0] as usize];
-            proxy_stream.read_exact(&mut domain_buf).await?;
-            let mut port_buf = [0u8; 2];
-            proxy_stream.read_exact(&mut port_buf).await?;
-            let port = u16::from_be_bytes(port_buf);
-            let domain_str = String::from_utf8_lossy(&domain_buf);
-            let host_port = format!("{}:{}", domain_str, port);
-            tokio::net::lookup_host(&host_port)
-                .await?
-                .next()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("Failed to resolve SOCKS5 UDP relay host: {}", host_port),
-                    )
-                })?
-        }
-        0x04 => {
-            // IPv6: 16 bytes IP + 2 bytes port
-            let mut addr_buf = [0u8; 18];
-            proxy_stream.read_exact(&mut addr_buf).await?;
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&addr_buf[..16]);
-            let ip = Ipv6Addr::from(octets);
-            let port = u16::from_be_bytes([addr_buf[16], addr_buf[17]]);
-            if ip.is_unspecified() {
-                SocketAddr::from((default_ip, port))
-            } else {
-                SocketAddr::from((IpAddr::V6(ip), port))
+            0x03 => {
+                // Domain: 1 byte len + len bytes domain + 2 bytes port
+                let mut len_buf = [0u8; 1];
+                proxy_stream.read_exact(&mut len_buf).await?;
+                let mut domain_buf = vec![0u8; len_buf[0] as usize];
+                proxy_stream.read_exact(&mut domain_buf).await?;
+                let mut port_buf = [0u8; 2];
+                proxy_stream.read_exact(&mut port_buf).await?;
+                let port = u16::from_be_bytes(port_buf);
+                let domain_str = String::from_utf8_lossy(&domain_buf);
+                let host_port = format!("{}:{}", domain_str, port);
+                tokio::time::timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host(&host_port))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("DNS lookup timed out for SOCKS5 UDP relay host: {}", host_port),
+                        )
+                    })??
+                    .next()
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("Failed to resolve SOCKS5 UDP relay host: {}", host_port),
+                        )
+                    })?
             }
-        }
-        atyp => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Invalid SOCKS5 ATYP in UDP ASSOCIATE reply: {:#04x}", atyp),
-            ));
-        }
-    };
+            0x04 => {
+                // IPv6: 16 bytes IP + 2 bytes port
+                let mut addr_buf = [0u8; 18];
+                proxy_stream.read_exact(&mut addr_buf).await?;
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&addr_buf[..16]);
+                let ip = Ipv6Addr::from(octets);
+                let port = u16::from_be_bytes([addr_buf[16], addr_buf[17]]);
+                if ip.is_unspecified() {
+                    SocketAddr::from((default_ip, port))
+                } else {
+                    SocketAddr::from((IpAddr::V6(ip), port))
+                }
+            }
+            atyp => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid SOCKS5 ATYP in UDP ASSOCIATE reply: {:#04x}", atyp),
+                ));
+            }
+        };
+
+        Ok::<SocketAddr, io::Error>(relay_addr)
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("SOCKS5 UDP ASSOCIATE handshake with {} timed out", proxy_addr),
+        )
+    })??;
 
     debug!(
         "SOCKS5 UDP ASSOCIATE established with relay endpoint {}",
@@ -216,7 +230,7 @@ pub fn decode_socks5_udp_packet(packet: &[u8]) -> io::Result<(&[u8], SocketAddr)
 }
 
 pub async fn handle_socks5_proxy(
-    mut client_stream: TcpStream,
+    client_stream: TcpStream,
     proxy_addr: &str,
     target_host: &str,
     port: u16,
@@ -228,98 +242,105 @@ pub async fn handle_socks5_proxy(
     );
     let mut proxy_stream = connect_tcp(proxy_addr, egress_mark).await?;
 
-    // 1. Client Greeting: VER=5, NMETHODS=1, METHOD=0 (No Auth)
-    proxy_stream.write_all(&[0x05, 0x01, 0x00]).await?;
+    tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, async {
+        // 1. Client Greeting: VER=5, NMETHODS=1, METHOD=0 (No Auth)
+        proxy_stream.write_all(&[0x05, 0x01, 0x00]).await?;
 
-    // 2. Server Choice
-    let mut greeting_resp = [0u8; 2];
-    proxy_stream.read_exact(&mut greeting_resp).await?;
-    if greeting_resp[0] != 0x05 || greeting_resp[1] != 0x00 {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("SOCKS5 proxy rejected authentication: {:?}", greeting_resp),
-        ));
-    }
-
-    // 3. Connect request: VER=5, CMD=1 (CONNECT), RSV=0
-    let mut request = Vec::with_capacity(32);
-    request.push(0x05); // VER
-    request.push(0x01); // CMD: CONNECT
-    request.push(0x00); // RSV
-
-    if let Ok(ip) = target_host.parse::<IpAddr>() {
-        match ip {
-            IpAddr::V4(v4) => {
-                request.push(0x01); // ATYP: IPv4
-                request.extend_from_slice(&v4.octets());
-            }
-            IpAddr::V6(v6) => {
-                request.push(0x04); // ATYP: IPv6
-                request.extend_from_slice(&v6.octets());
-            }
+        // 2. Server Choice
+        let mut greeting_resp = [0u8; 2];
+        proxy_stream.read_exact(&mut greeting_resp).await?;
+        if greeting_resp[0] != 0x05 || greeting_resp[1] != 0x00 {
+            return Err(io::Error::other(format!(
+                "SOCKS5 proxy rejected authentication: {:?}",
+                greeting_resp
+            )));
         }
-    } else {
-        let domain_bytes = target_host.as_bytes();
-        if domain_bytes.len() > 255 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Domain name too long for SOCKS5 (max 255 bytes)",
-            ));
+
+        // 3. Connect request: VER=5, CMD=1 (CONNECT), RSV=0
+        let mut request = Vec::with_capacity(32);
+        request.push(0x05); // VER
+        request.push(0x01); // CMD: CONNECT
+        request.push(0x00); // RSV
+
+        if let Ok(ip) = target_host.parse::<IpAddr>() {
+            match ip {
+                IpAddr::V4(v4) => {
+                    request.push(0x01); // ATYP: IPv4
+                    request.extend_from_slice(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    request.push(0x04); // ATYP: IPv6
+                    request.extend_from_slice(&v6.octets());
+                }
+            }
+        } else {
+            let domain_bytes = target_host.as_bytes();
+            if domain_bytes.len() > 255 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Domain name too long for SOCKS5 (max 255 bytes)",
+                ));
+            }
+            request.push(0x03); // ATYP: DOMAINNAME
+            request.push(domain_bytes.len() as u8);
+            request.extend_from_slice(domain_bytes);
         }
-        request.push(0x03); // ATYP: DOMAINNAME
-        request.push(domain_bytes.len() as u8);
-        request.extend_from_slice(domain_bytes);
-    }
-    request.extend_from_slice(&port.to_be_bytes());
+        request.extend_from_slice(&port.to_be_bytes());
 
-    proxy_stream.write_all(&request).await?;
+        proxy_stream.write_all(&request).await?;
 
-    // 4. Server Reply
-    let mut reply_hdr = [0u8; 4];
-    proxy_stream.read_exact(&mut reply_hdr).await?;
-    if reply_hdr[0] != 0x05 || reply_hdr[1] != 0x00 {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
+        // 4. Server Reply
+        let mut reply_hdr = [0u8; 4];
+        proxy_stream.read_exact(&mut reply_hdr).await?;
+        if reply_hdr[0] != 0x05 || reply_hdr[1] != 0x00 {
+            return Err(io::Error::other(format!(
                 "SOCKS5 proxy connection failed with REP: {:#04x}",
                 reply_hdr[1]
-            ),
-        ));
-    }
+            )));
+        }
 
-    // Discard BND.ADDR and BND.PORT
-    match reply_hdr[3] {
-        0x01 => {
-            // IPv4: 4 bytes IP + 2 bytes port
-            let mut discard = [0u8; 6];
-            proxy_stream.read_exact(&mut discard).await?;
+        // Discard BND.ADDR and BND.PORT
+        match reply_hdr[3] {
+            0x01 => {
+                // IPv4: 4 bytes IP + 2 bytes port
+                let mut discard = [0u8; 6];
+                proxy_stream.read_exact(&mut discard).await?;
+            }
+            0x03 => {
+                // Domain: 1 byte len + len bytes domain + 2 bytes port
+                let mut len = [0u8; 1];
+                proxy_stream.read_exact(&mut len).await?;
+                let mut discard = vec![0u8; len[0] as usize + 2];
+                proxy_stream.read_exact(&mut discard).await?;
+            }
+            0x04 => {
+                // IPv6: 16 bytes IP + 2 bytes port
+                let mut discard = [0u8; 18];
+                proxy_stream.read_exact(&mut discard).await?;
+            }
+            atyp => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid SOCKS5 ATYP in reply: {:#04x}", atyp),
+                ));
+            }
         }
-        0x03 => {
-            // Domain: 1 byte len + len bytes domain + 2 bytes port
-            let mut len = [0u8; 1];
-            proxy_stream.read_exact(&mut len).await?;
-            let mut discard = vec![0u8; len[0] as usize + 2];
-            proxy_stream.read_exact(&mut discard).await?;
-        }
-        0x04 => {
-            // IPv6: 16 bytes IP + 2 bytes port
-            let mut discard = [0u8; 18];
-            proxy_stream.read_exact(&mut discard).await?;
-        }
-        atyp => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Invalid SOCKS5 ATYP in reply: {:#04x}", atyp),
-            ));
-        }
-    }
+
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("SOCKS5 handshake with {} timed out", proxy_addr),
+        )
+    })??;
 
     debug!(
         "SOCKS5 proxy handshake established for {}:{}",
         target_host, port
     );
-    let _ = copy_bidirectional(&mut client_stream, &mut proxy_stream).await?;
-    Ok(())
+    relay_tcp(client_stream, proxy_stream).await
 }
 
 #[cfg(test)]

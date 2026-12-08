@@ -207,12 +207,23 @@ impl FakeIpManager {
         inner.dynamic_ip_to_domain.insert(ip, domain_norm.clone());
         inner.alloc_order.push_back(ip);
 
-        // Append to disk cache log
-        if let Err(e) = self.cache.append(&domain_norm, ip) {
+        // Release write lock BEFORE any disk I/O so lookups & connection tracking never stall
+        drop(inner);
+
+        debug!("Allocated fake IP {} for domain '{}'", ip, domain_norm);
+
+        // Persist to disk cache off the async worker thread when running inside Tokio
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let cache = self.cache.clone();
+            handle.spawn_blocking(move || {
+                if let Err(e) = cache.append(&domain_norm, ip) {
+                    warn!("Failed to append fake IP allocation to disk cache: {}", e);
+                }
+            });
+        } else if let Err(e) = self.cache.append(&domain_norm, ip) {
             warn!("Failed to append fake IP allocation to disk cache: {}", e);
         }
 
-        debug!("Allocated fake IP {} for domain '{}'", ip, domain_norm);
         Some(ip)
     }
 
@@ -239,9 +250,22 @@ impl FakeIpManager {
         let ip = ip.to_canonical();
         let mut inner = self.inner.write();
         if let Some(count) = inner.active_conns.get_mut(&ip) {
-            if *count > 0 {
+            if *count <= 1 {
+                inner.active_conns.remove(&ip);
+            } else {
                 *count -= 1;
             }
+        }
+    }
+
+    /// RAII guard that increments active connection count now and decrements on Drop,
+    /// preventing counter leaks even if a task is aborted or panics.
+    pub fn track_conn(&self, ip: &IpAddr) -> ConnGuard {
+        let ip = ip.to_canonical();
+        self.inc_conn(&ip);
+        ConnGuard {
+            manager: self.clone(),
+            ip,
         }
     }
 
@@ -260,5 +284,60 @@ impl FakeIpManager {
                 dynamic_records.len()
             );
         }
+    }
+}
+
+pub struct ConnGuard {
+    manager: FakeIpManager,
+    ip: IpAddr,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.manager.dec_conn(&self.ip);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_track_conn_guard_protects_and_releases_eviction() {
+        let temp_dir = std::env::temp_dir().join("fitproxy_test_conn_guard");
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let cache = Arc::new(DiskCache::new(temp_dir.join("cache.jsonl")));
+        // /30 has 2 usable host IPs: .1 and .2
+        let range: IpNet = "198.18.0.0/30".parse().unwrap();
+        let mgr = FakeIpManager::new(
+            range,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            cache,
+        );
+
+        let ip1 = mgr.lookup_or_allocate("a.example").unwrap();
+        let ip2 = mgr.lookup_or_allocate("b.example").unwrap();
+        assert_ne!(ip1, ip2);
+
+        let guard1 = mgr.track_conn(&ip1);
+        let guard2 = mgr.track_conn(&ip2);
+
+        // Both IPs are actively tracked; pool is exhausted
+        assert_eq!(mgr.lookup_or_allocate("c.example"), None);
+
+        // Dropping guard1 releases ip1 and prunes zero entry so ip1 can be evicted
+        drop(guard1);
+        assert!(!mgr.inner.read().active_conns.contains_key(&ip1));
+        let ip3 = mgr.lookup_or_allocate("c.example").unwrap();
+        assert_eq!(ip3, ip1);
+        assert_eq!(mgr.get_domain(&ip1), Some("c.example".to_string()));
+
+        drop(guard2);
+        assert!(mgr.inner.read().active_conns.is_empty());
+
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 }

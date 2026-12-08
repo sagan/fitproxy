@@ -28,14 +28,14 @@ fn current_timestamp() -> u64 {
 
 pub struct DiskCache {
     path: PathBuf,
-    writer_lock: Mutex<()>,
+    writer_lock: Mutex<Option<File>>,
 }
 
 impl DiskCache {
     pub fn new(path: PathBuf) -> Self {
         DiskCache {
             path,
-            writer_lock: Mutex::new(()),
+            writer_lock: Mutex::new(None),
         }
     }
 
@@ -46,16 +46,21 @@ impl DiskCache {
 
     /// Append a single allocation record to the JSONL log file.
     pub fn append(&self, domain: &str, ip: IpAddr) -> std::io::Result<()> {
-        let _guard = self.writer_lock.lock().unwrap();
+        let mut guard = self
+            .writer_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+        if guard.is_none() {
+            if let Some(parent) = self.path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            *guard = Some(file);
         }
-
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
 
         let record = CacheRecord {
             domain: domain.to_string(),
@@ -65,8 +70,18 @@ impl DiskCache {
 
         let mut json = serde_json::to_string(&record)?;
         json.push('\n');
-        file.write_all(json.as_bytes())?;
-        file.flush()?;
+
+        let write_res = if let Some(ref mut file) = *guard {
+            file.write_all(json.as_bytes()).and_then(|()| file.flush())
+        } else {
+            Ok(())
+        };
+
+        if let Err(e) = write_res {
+            // Drop cached handle so next append reopens the file cleanly
+            *guard = None;
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -80,7 +95,11 @@ impl DiskCache {
         static_fakeips: &HashMap<String, IpAddr>,
         static_ip_to_domain: &HashMap<IpAddr, String>,
     ) -> std::io::Result<(HashMap<String, IpAddr>, HashMap<IpAddr, String>)> {
-        let _guard = self.writer_lock.lock().unwrap();
+        let mut guard = self
+            .writer_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
 
         let mut domain_to_ip: HashMap<String, IpAddr> = HashMap::new();
         let mut ip_to_domain: HashMap<IpAddr, String> = HashMap::new();
@@ -198,8 +217,14 @@ impl DiskCache {
 
     /// Rewrite active records to a temporary file and atomically rename.
     pub fn compact(&self, active_records: &HashMap<String, IpAddr>) -> std::io::Result<()> {
-        let _guard = self.writer_lock.lock().unwrap();
-        Self::compact_internal(&self.path, active_records)
+        let mut guard = self
+            .writer_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let res = Self::compact_internal(&self.path, active_records);
+        // After atomic rename, invalidate cached handle so future appends open the new inode
+        *guard = None;
+        res
     }
 
     fn compact_internal(path: &Path, records: &HashMap<String, IpAddr>) -> std::io::Result<()> {
@@ -311,6 +336,41 @@ mod tests {
         assert_eq!(domain_to_ip.get("example.com"), Some(&ip1));
         assert_eq!(domain_to_ip.get("test.org"), Some(&ip2));
         assert_eq!(ip_to_domain.get(&ip1), Some(&"example.com".to_string()));
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_cache_append_after_compact_writes_to_new_file() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "fitproxy_test_compact_append_{}",
+            current_timestamp()
+        ));
+        let cache_path = temp_dir.join("cache.jsonl");
+
+        let cache = DiskCache::new(cache_path.clone());
+        let ip1 = IpAddr::from_str("198.18.0.2").unwrap();
+        let ip2 = IpAddr::from_str("198.18.0.3").unwrap();
+
+        cache.append("first.com", ip1).unwrap();
+        let mut active = HashMap::new();
+        active.insert("first.com".to_string(), ip1);
+        cache.compact(&active).unwrap();
+
+        // Append after atomic rename must reopen the new inode, not write to the unlinked file
+        cache.append("second.com", ip2).unwrap();
+
+        let range = IpNet::from_str("198.18.0.0/15").unwrap();
+        let rules = RuleSet::new(vec![
+            Rule::parse("first.com=direct").unwrap(),
+            Rule::parse("second.com=direct").unwrap(),
+        ]);
+        let (domain_to_ip, _) = cache
+            .load_and_clean(&range, &rules, &HashMap::new(), &HashMap::new())
+            .unwrap();
+
+        assert_eq!(domain_to_ip.get("first.com"), Some(&ip1));
+        assert_eq!(domain_to_ip.get("second.com"), Some(&ip2));
 
         let _ = fs::remove_dir_all(temp_dir);
     }
